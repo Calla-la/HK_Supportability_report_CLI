@@ -102,6 +102,62 @@ function New-TestExcelArray([int]$Rows, [int]$Columns) {
     ))
 }
 
+$soldToParty = '5395802'
+function Test-RetailDsSource([int]$SkuColumn) {
+    $dsValues = New-TestExcelArray 13 22
+    $dsValues[8, $SkuColumn] = 'SKU'
+    $dsValues[8, 17] = 5395802
+    $dsValues[8, 18] = '5395800'
+    $dsValues[8, 20] = '05395802'
+    $dsValues[8, 21] = '5395802'
+    $dsValues[8, 22] = '5395802'
+    $dsValues[9, 16] = 100
+    $dsValues[9, $SkuColumn] = 'SKU-A'
+    $dsValues[9, 17] = 2
+    $dsValues[9, 18] = 100
+    $dsValues[9, 20] = 3
+    $dsValues[9, 21] = 200
+    $dsValues[9, 22] = 300
+    $dsValues[10, $SkuColumn] = ' sku-a '
+    $dsValues[10, 17] = 4
+    $dsValues[11, $SkuColumn] = 'SKU-B'
+    $dsValues[11, 18] = 500
+    $dsValues[12, $SkuColumn] = 'Grand Total'
+    $dsValues[12, 17] = 999
+    $dsValues[13, 17] = 999
+    $dsTotals = Get-OpenOrderTotal -Values $dsValues -LastRow 13
+    if ($dsTotals.Count -ne 2 -or
+        (Get-MapValue -Map $dsTotals -Key 'SKU-A') -ne 9 -or
+        (Get-MapValue -Map $dsTotals -Key 'SKU-B') -ne 0 -or
+        (Get-MapValue -Map $dsTotals -Key 'SKU-MISSING') -ne 0) {
+        throw 'Retail DS open orders must sum only SoldTo 5395802 in N:T by SKU, excluding totals and blank SKUs.'
+    }
+    $dsValues[8, 17] = $null
+    $dsValues[8, 20] = $null
+    $warnings = @()
+    $dsTotals = Get-OpenOrderTotal -Values $dsValues -LastRow 13 `
+        -WarningVariable warnings -WarningAction SilentlyContinue
+    $missingQuantity = Get-MapValue -Map $dsTotals -Key 'SKU-A'
+    if ($dsTotals.Count -ne 0 -or $missingQuantity -isnot [double] -or
+        $missingQuantity -ne 0 -or
+        $warnings.Count -ne 1 -or
+        [string]$warnings[0] -notlike '*5395802*numeric zero*') {
+        throw 'Missing SoldTo in N:T must warn and produce numeric zero, ignoring U:V.'
+    }
+    $dsValues[8, $SkuColumn] = $null
+    try {
+        Get-OpenOrderTotal -Values $dsValues -LastRow 13
+        throw 'A missing SKU header was silently accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notlike 'HK OOR pivot N:T is missing*SKU*') {
+            throw
+        }
+    }
+}
+Test-RetailDsSource -SkuColumn 15
+Test-RetailDsSource -SkuColumn 16
+
 function Get-LastDataRow($Worksheet, [int]$Column) {
     if ($Worksheet.Name -eq 'Destination') {
         if ($Column -ne $Worksheet.ProductColumn) {
@@ -173,7 +229,12 @@ function Set-RangeValues($Worksheet, $Range, $Values, $RowRuns, $Context) {
     $Worksheet.Writes.Add($Range.Address)
 }
 
-function Test-RetailLayout([bool]$Unified, [bool]$InvalidHeader = $false) {
+function Test-RetailLayout(
+    [bool]$Unified,
+    [bool]$InvalidHeader = $false,
+    [bool]$DsOnly = $false
+) {
+    $DsOpenOrdersOnly = $DsOnly
     $sameWorkbook = $Unified
     $DestinationSheetName = if ($Unified) {
         'Retail supportability'
@@ -205,8 +266,12 @@ function Test-RetailLayout([bool]$Unified, [bool]$InvalidHeader = $false) {
     }
     $destination.Range('BN96:BP98').Value2 = 'Keep existing formulas'
     $destination.Range('CF4:CO5').Value2 = 'Keep former inventory cells'
+    $destination.Range('AL4:AL5').Value2 = 'Keep AL formulas'
+    $destination.Range('AL4:AL5').NumberFormat = '0.00'
     $destinationWorkbook.Worksheets.Items[$DestinationSheetName] = $destination
-    foreach ($name in @('HK OOR Pivot', 'DDR pivot')) {
+    $sourceSheets = if ($DsOnly) { @('HK OOR Pivot') }
+        else { @('HK OOR Pivot', 'DDR pivot') }
+    foreach ($name in $sourceSheets) {
         $sourceWorkbook.Worksheets.Items[$name] = [RetailLayoutTestSheet]::new()
     }
     $destination.Cells.Item(3, 54).Value2 = 'Keep BB header'
@@ -215,7 +280,7 @@ function Test-RetailLayout([bool]$Unified, [bool]$InvalidHeader = $false) {
     $destination.Cells.Item(5, 54).Value2 = 0
     $destination.Cells.Item(4, 54).NumberFormat = '#'
     $destination.Cells.Item(5, 54).NumberFormat = '#'
-    if ($Unified) {
+    if ($Unified -and -not $DsOnly) {
         $sourceWorkbook.Worksheets.Items['Retail INV'] = New-TestStockSheet
     }
     . $configureLayout
@@ -235,6 +300,29 @@ function Test-RetailLayout([bool]$Unified, [bool]$InvalidHeader = $false) {
         return
     }
     . $refreshBody
+    $dsAddress = if ($Unified) { 'AC4:AC5' } else { 'AS4:AS5' }
+    $expectedDsFormat = if ($Unified) { '#,##0;-#,##0;;@' } else { '' }
+    if ($destination.Range($dsAddress).NumberFormat -ne $expectedDsFormat -or
+        $destination.Range('AL4:AL5').Value2 -ne 'Keep AL formulas' -or
+        $destination.Range('AL4:AL5').NumberFormat -ne '0.00') {
+        throw 'AC zeros must display blank in the unified report without changing AL or legacy formats.'
+    }
+    if ($DsOnly) {
+        $dsAddress = if ($Unified) { 'AC4:AC5' } else { 'AS4:AS5' }
+        $values = $destination.Range($dsAddress).Value2
+        if (($destination.Writes -join ',') -ne $dsAddress -or
+            $values[1, 1] -ne 5 -or $values[2, 1] -ne 0) {
+            throw 'DS-only refresh must write only the matched DS order column.'
+        }
+        if ($destinationWorkbook.SaveCount -ne 1 -or
+            $excel.Calculation -ne -4105 -or
+            $destination.Cells.Item(4, 54).Formula2 -ne '=KEEP_LEGACY_BB()' -or
+            $destination.Cells.Item(1, 2).Value2 -ne '=SUBTOTAL(9,B6:B1048576)' -or
+            $destination.Cells.Item(3, $futureHeaderColumn).Value2 -ne 'Old date') {
+            throw 'DS-only refresh changed unrelated cells or did not save once with Automatic calculation.'
+        }
+        return
+    }
     $monthlyAddress = if ($Unified) { 'P4:R5' } else { 'U4:W5' }
     $orderAddress = if ($Unified) { 'AC4:AK5' } else { 'AS4:BA5' }
     $actualAddress = if ($Unified) { 'BA4:BA5' } else { 'BT4:BT5' }
@@ -300,6 +388,8 @@ function Test-RetailLayout([bool]$Unified, [bool]$InvalidHeader = $false) {
 Test-RetailLayout -Unified $true
 Test-RetailLayout -Unified $false
 Test-RetailLayout -Unified $true -InvalidHeader $true
+Test-RetailLayout -Unified $true -DsOnly $true
+Test-RetailLayout -Unified $false -DsOnly $true
 
 $target = [RetailLayoutTestSheet]::new()
 $source = New-TestStockSheet

@@ -14,10 +14,11 @@ When the user says "Run CMMR supportability report refresh":
 6. If processing or validation fails, report the exact failure and do not
    report success.
 
-CMMR `X:AA` refresh functionality, including its separate entry point and
-IB PO confirmation calculations, has been removed. Neither the individual
-nor the combined supportability refresh updates `X:AA` or `X3:AA3`.
-Preserve all existing values, formulas, headers, and formatting there.
+The standard CMMR `X:AA` confirmation refresh has been removed. Neither the
+standard individual nor the combined supportability refresh updates
+`X:AA` or `X3:AA3`. Preserve that region during standard refreshes.
+Only the separately authorized independent IB PO `-WeeklyOnly` mode below
+may update `W:AB`; never invoke it as part of a standard report refresh.
 
 ## Workbooks
 
@@ -52,6 +53,9 @@ weekly actuals, or Retail.
 
 - Match source `SKU` or `Material` to destination `Product ID` in column `L`.
 - Destination product data begins on row 4.
+- Include filtered-out and hidden product rows. Determine the last data row
+  from column contents within UsedRange without changing filters; Excel
+  `End(xlUp)` and `Find` can skip trailing filtered rows.
 - A source product that is absent from a required PivotTable contributes
   numeric `0`.
 
@@ -62,6 +66,11 @@ For an explicitly requested open-orders-only update, use
 validates only `R:U` in the unified destination, preserving formatting and
 skipping all other report updates and Retail.
 Do not combine it with another `Only` mode.
+
+For an explicitly requested U-column-only correction in the unified workbook,
+use `-UOnly` instead. It uses the same SoldTo `1001089` aggregation and
+updates only `U4:U<last-product-row>`, preserving all other columns, row 1,
+formatting, and Retail. Do not combine it with another `Only` mode.
 
 Write values to unified destination columns `R:U`:
 
@@ -118,7 +127,81 @@ Write values to unified destination columns `R:U`:
 - On Friday, Saturday, or Sunday, use Monday through Thursday of the current
   calendar week.
 
-## Protection requirements
+## Independent IB PO DS refresh - confirmed AC:AH rules
+
+This is separate from the standard CMMR and combined report refreshes. Use
+`scripts\Refresh-HkIbPo.ps1 -WorkbookPath "<explicit-path>" -DsOnly`.
+Do not omit `-DsOnly`: the default branch contains unfinished legacy logic
+and does not implement these confirmed rules. Do not add this command to
+`refresh HK all surface reports` without an explicit request.
+
+- Match `IB PO pvt!CA:DZ` Material in `CA` to destination Product ID in `L`.
+  Source plant headers are in row 4, delivery dates in row 5, and product
+  data starts at row 6. Destination product data starts at row 4.
+- Include only Plant `5861` and `5864`. Grand Total means the per-SKU sum
+  of these two plants across all delivery dates, including dates outside
+  the six output weeks. Do not double count pivot subtotal or total columns.
+- Write weekly source quantities only when destination `T` is nonzero and
+  the per-SKU Grand Total is **greater than or equal to T**. Equality
+  qualifies. Otherwise, including T=0 or a missing SKU, write numeric zero
+  displaying blank.
+- Write six fixed consecutive Friday-ending buckets to `AC:AH`. `AC`
+  includes every delivery date through the current natural week's Friday,
+  including all overdue dates. `AD:AH` are the following five Friday-ending
+  weeks; do not skip or compact empty weeks. Do not shift dates by seven
+  days or compare quantities with `CMMR pvt` or inventory.
+- Derive `AC3:AH3` from the dates in `CA5:DZ5`, grouped into those buckets.
+  If a bucket has no source date, write numeric zero displaying blank.
+  Missing weekly quantities also become numeric zero displaying blank.
+- Write only `AC3:AH3` and `AC:AH` product data. Preserve `W:AB`, all other
+  sheets and cells, and all row 1 formulas. Preserve existing formatting;
+  only missing-date header cells may receive the number-format adjustment
+  needed to hide numeric zero, retaining their positive-date display.
+- Use Excel COM. Disable OneDrive AutoSave during changes, check protected
+  content before saving, restore Automatic calculation before saving, and
+  reopen read-only to validate persisted values and zero display. Restore
+  the original enabled AutoSave state after the explicit save.
+
+The user confirmed these results in `test CLI.xlsx` on 2026-11-30 and then
+authorized the formal workbook through the separate `refresh surface inbound PO`
+shortcut documented in `.github\copilot-instructions.md`. Do not use the
+unfinished legacy branch without an explicit mode.
+
+## Independent IB PO W:AB refresh
+
+Use `scripts\Refresh-HkIbPo.ps1 -WorkbookPath "<explicit-path>" -WeeklyOnly`
+only when the user requests this update. Do not combine `-WeeklyOnly` with
+`-DsOnly` or add either mode to the standard combined refresh.
+
+- A destination SKU qualifies when `T = 0` **or** `V > T`.
+- Read only `CMMR pvt!A:BZ`. Match SKU to destination Product ID in `L`,
+  include only `HK`, and aggregate confirmed quantities by `Date to release`.
+- Starting with the current week, select the earliest six weeks with
+  nonzero HK quantities in ascending date order. Use one shared set of
+  weeks for `W:AB`; gaps without data are skipped, unlike the fixed
+  consecutive `AC:AH` buckets.
+- Write the corresponding SKU quantities to `W:AB` and the release-date
+  headers to `W3:AB3`. When fewer than six weeks exist, clear old headers
+  and data in the unused columns for every SKU, leaving them blank.
+- For SKUs not satisfying `T = 0 or V > T`, write numeric zero displaying
+  blank in the selected-week columns. A qualifying SKU absent from the
+  source also contributes numeric zero.
+- Do not use legacy inventory comparisons, IB PO supply gates, or seven-day
+  date shifts. Preserve the confirmed `AC:AH` results and all cells outside
+  the W:AB header/data ranges, including row 1 and every other worksheet.
+- Preserve formatting, including fonts. Only selected-week data cells
+  whose numeric zeros are visible may receive the number-format adjustment
+  needed to display zero as blank; preserve their other format sections.
+  Unused headers are cleared, not filled with zero.
+- Use the same Excel COM, AutoSave, Automatic calculation, protected-content
+  checks, and read-only persisted validation safeguards as the DS mode.
+
+The user confirmed the W:AB test results on 2026-11-30 and authorized both
+independent modes on the formal workbook under `refresh surface inbound PO`.
+Run W:AB first, then AC:AH, stopping on any failure. This does not authorize
+adding either mode to `refresh HK all surface reports`.
+
+## Standard refresh protection requirements
 
 - Do not change row 1.
 - Only update unified destination cells in columns `N:P`, `R:U`,

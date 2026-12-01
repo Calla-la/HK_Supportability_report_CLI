@@ -36,7 +36,7 @@ $rangeStatements = @($refreshTry.Body.Statements | Where-Object {
     $_ -is [Management.Automation.Language.IfStatementAst] -and
     $_.Extent.Text -match '\$(monthlyTarget|openOrderTarget|stockWeeklyTarget)'
 })
-if ($layoutAssignments.Count -ne 3 -or $rangeStatements.Count -ne 9) {
+if ($layoutAssignments.Count -ne 3 -or $rangeStatements.Count -ne 10) {
     throw 'Could not locate the CMMR layout, write, and validation blocks.'
 }
 $configureLayout = [scriptblock]::Create(
@@ -58,12 +58,14 @@ function Assert-ArrayValues($Actual, $Expected, $RangeName) {
     $validated.Add($RangeName)
 }
 
-foreach ($mode in @('Full', 'MonthlyOnly', 'OpenOrdersOnly', 'InventoryOnly', 'WeeklyOnly')) {
+foreach ($mode in @('Full', 'MonthlyOnly', 'OpenOrdersOnly', 'InventoryOnly', 'WeeklyOnly', 'UOnly')) {
+$UOnly = $mode -eq 'UOnly'
 $MonthlyOnly = $mode -eq 'MonthlyOnly'
-$OpenOrdersOnly = $mode -eq 'OpenOrdersOnly'
+$OpenOrdersOnly = $mode -eq 'OpenOrdersOnly' -or $UOnly
 $InventoryOnly = $mode -eq 'InventoryOnly'
 $WeeklyOnly = $mode -eq 'WeeklyOnly'
 foreach ($unified in @($true, $false)) {
+        if ($UOnly -and -not $unified) { continue }
         $sameWorkbook = $unified
         $DestinationSheetName = if ($unified) {
             'CMMR Supportability'
@@ -75,7 +77,7 @@ foreach ($unified in @($true, $false)) {
         $validated = [Collections.Generic.List[string]]::new()
         $rowRuns = @()
         $monthlyOutput = [object[,]]::new(2, 3)
-        $openOrderOutput = [object[,]]::new(2, 4)
+        $openOrderOutput = [object[,]]::new(2, $(if ($UOnly) { 1 } else { 4 }))
         $stockWeeklyOutput = [object[,]]::new(
             2, $(if ($InventoryOnly -or $WeeklyOnly) { 1 } else { 2 })
         )
@@ -83,9 +85,11 @@ foreach ($unified in @($true, $false)) {
         $monthlyOutput[0, 1] = 11
         $monthlyOutput[0, 2] = 12
         $openOrderOutput[0, 0] = 100
-        $openOrderOutput[0, 1] = 200
-        $openOrderOutput[0, 2] = 300
-        $openOrderOutput[0, 3] = 400
+        if (-not $UOnly) {
+            $openOrderOutput[0, 1] = 200
+            $openOrderOutput[0, 2] = 300
+            $openOrderOutput[0, 3] = 400
+        }
         $stockWeeklyOutput[0, 0] = 500
         if (-not $InventoryOnly -and -not $WeeklyOnly) {
             $stockWeeklyOutput[0, 1] = 600
@@ -100,7 +104,10 @@ foreach ($unified in @($true, $false)) {
         $expectedLabels = if ($unified) {
             @('N:P', 'R:U', 'AK:AL')
         } else { @('O:Q', 'S:V', 'AM:AN') }
-        if ($MonthlyOnly) {
+        if ($UOnly) {
+            $expectedAddresses = @('U4:U5')
+            $expectedLabels = @('U:U')
+        } elseif ($MonthlyOnly) {
             $expectedAddresses = @($expectedAddresses[0])
             $expectedLabels = @($expectedLabels[0])
         } elseif ($OpenOrdersOnly) {
@@ -119,6 +126,7 @@ foreach ($unified in @($true, $false)) {
         $expectedValidation = $expectedLabels | ForEach-Object {
             "$DestinationSheetName $_"
         }
+        if ($UOnly) { $expectedValidation = @($expectedValidation) * 2 }
         if (($validated -join ',') -ne ($expectedValidation -join ',')) {
             throw "Incorrect validation labels: $($validated -join ',')"
         }
@@ -140,10 +148,52 @@ foreach ($definition in $ast.FindAll({
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $node.Name -in @(
         'Get-NormalizedKey', 'Get-NormalizedSoldTo', 'ConvertTo-Number',
-        'Add-ToMap', 'Get-DisplayedMonth', 'Get-MonthlyActuals', 'Get-MapValue'
+        'Add-ToMap', 'Get-DisplayedMonth', 'Get-MonthlyActuals', 'Get-MapValue',
+        'Get-PivotBlockTotals'
     )
 }, $false)) {
     Invoke-Expression $definition.Extent.Text
+}
+$uMapping = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.IfStatementAst] -and
+    $node.Extent.Text -match '^if \(\$UOnly\)' -and
+    $node.Extent.Text -match '\$openOrderOutput\[\$outputRow, 0\]'
+}, $false)
+if ($null -eq $uMapping) { throw 'Could not locate U-only output mapping.' }
+$mapOpenOrderOutput = [scriptblock]::Create($uMapping.Extent.Text)
+$oorValues = [Array]::CreateInstance([object], [int[]]@(12, 22), [int[]]@(1, 1))
+$oorValues[8, 6] = '0005395800'
+$oorValues[8, 9] = '0001001089'
+$oorValues[8, 10] = 'Grand Total'
+$oorValues[9, 3] = 'sku-a'; $oorValues[9, 9] = 2
+$oorValues[10, 3] = 'SKU-A'; $oorValues[10, 9] = 3
+$oorValues[11, 3] = 'SKU-B'; $oorValues[11, 6] = 99
+$oorValues[12, 3] = 'Grand Total'; $oorValues[12, 9] = 9999
+$columnV = Get-PivotBlockTotals -Values $oorValues -LastRow 12 `
+    -SkuColumn 3 -SoldToHeaderRow 8 -FirstValueColumn 4 -LastValueColumn 10 `
+    -IncludedSoldTo @('1001089')
+$UOnly = $true
+$outputRow = 0
+foreach ($productId in @('SKU-A', 'SKU-B', 'MISSING-SKU')) {
+    $openOrderOutput = [object[,]]::new(1, 1)
+    . $mapOpenOrderOutput
+    $expected = if ($productId -eq 'SKU-A') { 5 } else { 0 }
+    if ($openOrderOutput[0, 0] -isnot [double] -or
+        $openOrderOutput[0, 0] -ne $expected) {
+        throw "Incorrect U-only quantity for $productId."
+    }
+}
+foreach ($otherMode in @('MonthlyOnly', 'OpenOrdersOnly', 'InventoryOnly', 'WeeklyOnly')) {
+    $arguments = @{ SourceWorkbookPath = 'unused.xlsx'; UOnly = $true }
+    $arguments[$otherMode] = $true
+    $caught = $false
+    try { & $scriptPath @arguments }
+    catch {
+        if ($_.Exception.Message -ne 'UOnly cannot be combined with another Only mode.') { throw }
+        $caught = $true
+    }
+    if (-not $caught) { throw "UOnly accepted conflicting mode $otherMode." }
 }
 $monthlyLoop = $ast.FindAll({
     param($node)
@@ -268,4 +318,58 @@ if (-not $caught -or $state.Attempts -gt 4) {
     throw 'Persistent Excel busy error did not stop at the retry deadline.'
 }
 
-Write-Host 'CMMR layout, monthly aggregation, and bounded COM retry tests passed.'
+foreach ($name in @('Release-ComObject', 'Get-LastDataRow')) {
+    $definition = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq $name
+    }, $false)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+foreach ($case in @(
+    @{ Start = 3; Values = @('VISIBLE', '', 'FILTERED-OUT', ''); Expected = 5 },
+    @{ Start = 1; Values = @('VISIBLE', '=IF(TRUE,"","")', ''); Expected = 2 },
+    @{ Start = 7; Values = @(0); Expected = 7 },
+    @{ Start = 7; Values = @(''); Expected = 1 },
+    @{ Start = 3; Values = @('', '', ''); Expected = 1 }
+)) {
+    $formulas = if ($case.Values.Count -eq 1) {
+        $case.Values[0]
+    } else {
+        $array = [Array]::CreateInstance(
+            [object], [int[]]@($case.Values.Count, 1), [int[]]@(1, 1)
+        )
+        for ($i = 0; $i -lt $case.Values.Count; $i++) {
+            $array[($i + 1), 1] = $case.Values[$i]
+        }
+        ,$array
+    }
+    $cells = [pscustomobject]@{}
+    $cells | Add-Member ScriptMethod Item {
+        param($Row, $Column)
+        $cell = [pscustomobject]@{ Row = $Row; Column = $Column }
+        $cell | Add-Member ScriptMethod End { param($Direction) [pscustomobject]@{ Row = 3 } }
+        return $cell
+    }
+    $sheet = [pscustomobject]@{
+        UsedRange = [pscustomobject]@{
+            Row = $case.Start
+            Rows = [pscustomobject]@{ Count = $case.Values.Count }
+        }
+        Cells = $cells
+        Formulas = $formulas
+    }
+    $sheet | Add-Member ScriptMethod Range {
+        param($First, $Last)
+        if ($First.Column -ne 12 -or $Last.Column -ne 12) {
+            throw 'Last-row detection read outside the requested column.'
+        }
+        return [pscustomobject]@{ Formula = $this.Formulas }
+    }
+    $actual = Get-LastDataRow -Worksheet $sheet -Column 12
+    if ($actual -ne $case.Expected) {
+        throw "Filtered/blank/formula last-row detection: expected $($case.Expected), found $actual."
+    }
+}
+
+Write-Host 'CMMR layout, aggregation, filtered last-row, and bounded COM retry tests passed.'

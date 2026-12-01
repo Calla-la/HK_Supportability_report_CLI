@@ -9,7 +9,9 @@ param(
 
     [datetime]$AsOfDate = (Get-Date),
 
-    [string]$DestinationSheetName
+    [string]$DestinationSheetName,
+
+    [switch]$DsOpenOrdersOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -315,18 +317,37 @@ function Get-OpenOrderTotal {
         [Parameter(Mandatory = $true)][int]$LastRow
     )
     $map = New-Map
+    $skuColumn = 0
+    $quantityColumns = [Collections.Generic.List[int]]::new()
+    for ($column = 14; $column -le 20; $column++) {
+        $header = $Values[8, $column]
+        if ((Get-Key -Value $header) -eq 'SKU') {
+            if ($skuColumn -ne 0) {
+                throw 'HK OOR pivot N:T contains more than one SKU header in row 8.'
+            }
+            $skuColumn = $column
+        }
+        elseif ((Get-SoldTo -Value $header) -eq $soldToParty) {
+            $quantityColumns.Add($column)
+        }
+    }
+    if ($skuColumn -eq 0) {
+        throw 'HK OOR pivot N:T is missing the SKU header in row 8.'
+    }
+    if ($quantityColumns.Count -eq 0) {
+        Write-Warning "HK OOR pivot N:T is missing SoldTo $soldToParty in row 8; DS open orders will be numeric zero."
+        return ,$map
+    }
     for ($row = 9; $row -le $LastRow; $row++) {
-        $sku = Get-Key -Value $Values[$row, 16]
+        $sku = Get-Key -Value $Values[$row, $skuColumn]
         if ([string]::IsNullOrWhiteSpace($sku) -or $sku -match 'TOTAL$') {
             continue
         }
         $total = [double]0
-        for ($column = 17; $column -le 22; $column++) {
-            if ((Get-SoldTo -Value $Values[8, $column]) -eq $soldToParty) {
-                $total += ConvertTo-Number `
-                    -Value $Values[$row, $column] `
-                    -Context "DS open order row $row, column $column"
-            }
+        foreach ($column in $quantityColumns) {
+            $total += ConvertTo-Number `
+                -Value $Values[$row, $column] `
+                -Context "DS open order row $row, column $column"
         }
         Add-Total -Map $map -Key $sku -Value $total
     }
@@ -636,12 +657,12 @@ function Set-RangeValues {
                 }
             }
 
-            Invoke-ExcelComRetry `
-                -Context (
-                    "$Context rows $($run.StartRow)-$($run.EndRow), " +
-                    "columns $($columnRun.StartColumn)-$($columnRun.EndColumn)"
-                ) `
-                -Operation {
+            $writeContext =
+                "$Context; worksheet '$($Worksheet.Name)', " +
+                "rows $($run.StartRow)-$($run.EndRow), " +
+                "columns $($columnRun.StartColumn)-$($columnRun.EndColumn)"
+            try {
+                Invoke-ExcelComRetry -Context $writeContext -Operation {
                     $firstCell = $null
                     $lastCell = $null
                     $runRange = $null
@@ -663,6 +684,11 @@ function Set-RangeValues {
                         Release-ComObject -ComObject $firstCell
                     }
                 }
+            }
+            catch {
+                $_.Exception.Data['RetailWriteContext'] = $writeContext
+                throw
+            }
         }
     }
 }
@@ -858,6 +884,9 @@ $destinationWorkbook = $null
 $excelProcess = $null
 $refreshSucceeded = $false
 $comFilterRegistered = $false
+$saveStarted = $false
+$refreshError = $null
+$excelExited = $false
 
 try {
     Register-RetailExcelComFilter
@@ -908,7 +937,9 @@ public static class RetailExcelProcessResolver
     }
 
     $oorSheet = $sourceWorkbook.Worksheets.Item('HK OOR Pivot')
-    $ddrSheet = $sourceWorkbook.Worksheets.Item('DDR pivot')
+    if (-not $DsOpenOrdersOnly) {
+        $ddrSheet = $sourceWorkbook.Worksheets.Item('DDR pivot')
+    }
     $targetSheet = $destinationWorkbook.Worksheets.Item($DestinationSheetName)
     $productHeader = $null
     try {
@@ -923,19 +954,32 @@ public static class RetailExcelProcessResolver
         Release-ComObject -ComObject $productHeader
     }
 
-    $oorLastRow = [math]::Max(
-        (Get-LastDataRow -Worksheet $oorSheet -Column 16),
-        (Get-LastDataRow -Worksheet $oorSheet -Column 27)
-    )
-    $oorRange = $oorSheet.Range("A1:AP$oorLastRow")
+    $oorLastRow = 8
+    foreach ($column in 14..20) {
+        $oorLastRow = [math]::Max(
+            $oorLastRow,
+            (Get-LastDataRow -Worksheet $oorSheet -Column $column)
+        )
+    }
+    $oorEndColumn = 'T'
+    if (-not $DsOpenOrdersOnly) {
+        $oorLastRow = [math]::Max(
+            $oorLastRow,
+            (Get-LastDataRow -Worksheet $oorSheet -Column 27)
+        )
+        $oorEndColumn = 'AP'
+    }
+    $oorRange = $oorSheet.Range("A1:$oorEndColumn$oorLastRow")
     $oorValues = $oorRange.Value2
 
-    $ddrLastRow = [math]::Max(
-        (Get-LastDataRow -Worksheet $ddrSheet -Column 2),
-        (Get-LastDataRow -Worksheet $ddrSheet -Column 36)
-    )
-    $ddrRange = $ddrSheet.Range("A1:CZ$ddrLastRow")
-    $ddrValues = $ddrRange.Value2
+    if (-not $DsOpenOrdersOnly) {
+        $ddrLastRow = [math]::Max(
+            (Get-LastDataRow -Worksheet $ddrSheet -Column 2),
+            (Get-LastDataRow -Worksheet $ddrSheet -Column 36)
+        )
+        $ddrRange = $ddrSheet.Range("A1:CZ$ddrLastRow")
+        $ddrValues = $ddrRange.Value2
+    }
 
     $targetLastRow = Get-LastDataRow -Worksheet $targetSheet `
         -Column $targetLayout.ProductColumn
@@ -949,109 +993,130 @@ public static class RetailExcelProcessResolver
 
     $dsOpenOrder = Get-OpenOrderTotal `
         -Values $oorValues -LastRow $oorLastRow
-    $weeklyOpenOrder = Get-WeeklyOpenOrders `
-        -Values $oorValues -LastRow $oorLastRow -RunDate $AsOfDate
-    $monthly = Get-MonthlyActuals `
-        -Values $ddrValues -LastRow $ddrLastRow
-    $weeklyActual = Get-WeeklyActuals `
-        -Values $ddrValues -LastRow $ddrLastRow -RunDate $AsOfDate
-    $targetRowCount = $targetLastRow - $targetStartRow + 1
-    $monthlyOutput = New-Object 'object[,]' $targetRowCount, 3
-    $openOrderOutput = New-Object 'object[,]' $targetRowCount, 9
-    $weeklyActualOutput = New-Object 'object[,]' $targetRowCount, 1
-    for ($outputRow = 0; $outputRow -lt $targetRowCount; $outputRow++) {
-        $productId = Get-Key -Value $productValues[($outputRow + 1), 1]
-        for ($index = 0; $index -lt 3; $index++) {
-            $monthValue = [double]0
-            if ($index -lt $monthly.Months.Count) {
-                $month = $monthly.Months[$index]
-                $monthValue = Get-MapValue `
-                    -Map $monthly.Maps[$month] -Key $productId
-            }
-            $monthlyOutput[$outputRow, $index] = $monthValue
-        }
-
-        $openOrderOutput[$outputRow, 0] =
-            Get-MapValue -Map $dsOpenOrder -Key $productId
-        $openOrderOutput[$outputRow, 1] = Get-MapValue `
-            -Map $weeklyOpenOrder.Current -Key $productId
-
-        for ($index = 0; $index -lt 7; $index++) {
-            $futureValue = [double]0
-            if ($index -lt $weeklyOpenOrder.Future.Count) {
-                $futureValue = Get-MapValue `
-                    -Map $weeklyOpenOrder.Future[$index].Values `
-                    -Key $productId
-            }
-            $openOrderOutput[$outputRow, (2 + $index)] = $futureValue
-        }
-
-        $weeklyActualOutput[$outputRow, 0] =
-            Get-MapValue -Map $weeklyActual.Values -Key $productId
-    }
-
-    $monthlyTarget = $targetSheet.Range(
-        "$($targetLayout.MonthlyStart)${targetStartRow}:$($targetLayout.MonthlyEnd)${targetLastRow}"
-    )
-    $openOrderTarget = $targetSheet.Range(
-        "$($targetLayout.OpenOrderStart)${targetStartRow}:$($targetLayout.OpenOrderEnd)${targetLastRow}"
-    )
-    $weeklyActualTarget = $targetSheet.Range(
-        "$($targetLayout.WeeklyActual)${targetStartRow}:$($targetLayout.WeeklyActual)${targetLastRow}"
-    )
     $rowRuns = Get-RowVisibilityRuns `
         -Worksheet $targetSheet `
         -StartRow $targetStartRow `
         -EndRow $targetLastRow
-
-    Set-RangeValues -Worksheet $targetSheet -Range $monthlyTarget `
-        -Values $monthlyOutput -RowRuns $rowRuns `
-        -Context "write Retail Supportability $monthlyColumns"
-    Set-RangeValues -Worksheet $targetSheet -Range $openOrderTarget `
-        -Values $openOrderOutput -RowRuns $rowRuns `
-        -Context "write Retail Supportability $openOrderColumns"
-    Set-RangeValues -Worksheet $targetSheet -Range $weeklyActualTarget `
-        -Values $weeklyActualOutput -RowRuns $rowRuns `
-        -Context "write Retail Supportability $($targetLayout.WeeklyActual)"
-    Invoke-ExcelComRetry `
-        -Context "format Retail Supportability $($targetLayout.WeeklyActual)" `
-        -Operation {
-            $weeklyActualTarget.NumberFormat = '#,##0;-#,##0;;@'
-        }
-    for ($index = 0; $index -lt 7; $index++) {
-        Invoke-ExcelComRetry `
-            -Context "write future header column $($targetLayout.FutureHeaderColumn + $index)" `
-            -Operation {
-                $header = $null
-                try {
-                    $header = $targetSheet.Cells.Item(
-                        3, $targetLayout.FutureHeaderColumn + $index
-                    )
-                    if ($index -lt $weeklyOpenOrder.Future.Count) {
-                        $header.Value2 =
-                            $weeklyOpenOrder.Future[$index].Friday.ToOADate()
-                        $header.NumberFormat = 'mm/dd'
-                    }
-                    else {
-                        $header.ClearContents()
-                    }
-                }
-                finally {
-                    Release-ComObject -ComObject $header
-                }
-            }
-    }
-
     $stockLookups = @()
-    if ($sameWorkbook) {
-        $stockSheet = $null
-        try {
-            $stockSheet = $sourceWorkbook.Worksheets.Item('Retail INV')
-            $stockLookups = @(Set-RetailStockLookup -Worksheet $targetSheet `
-                -SourceWorksheet $stockSheet -ProductValues $productValues `
-                -StartRow $targetStartRow)
+    $dsTarget = $targetSheet.Range(
+        "$($targetLayout.OpenOrderStart)${targetStartRow}:$($targetLayout.OpenOrderStart)${targetLastRow}"
+    )
+    if ($DsOpenOrdersOnly) {
+        $targetRowCount = $targetLastRow - $targetStartRow + 1
+        $dsOutput = New-Object 'object[,]' $targetRowCount, 1
+        for ($outputRow = 0; $outputRow -lt $targetRowCount; $outputRow++) {
+            $productId = Get-Key -Value $productValues[($outputRow + 1), 1]
+            $dsOutput[$outputRow, 0] =
+                Get-MapValue -Map $dsOpenOrder -Key $productId
         }
-        finally { Release-ComObject -ComObject $stockSheet }
+        Set-RangeValues -Worksheet $targetSheet -Range $dsTarget `
+            -Values $dsOutput -RowRuns $rowRuns `
+            -Context "write $DestinationSheetName $($targetLayout.OpenOrderStart)"
+    }
+    else {
+        $weeklyOpenOrder = Get-WeeklyOpenOrders `
+            -Values $oorValues -LastRow $oorLastRow -RunDate $AsOfDate
+        $monthly = Get-MonthlyActuals `
+            -Values $ddrValues -LastRow $ddrLastRow
+        $weeklyActual = Get-WeeklyActuals `
+            -Values $ddrValues -LastRow $ddrLastRow -RunDate $AsOfDate
+        $targetRowCount = $targetLastRow - $targetStartRow + 1
+        $monthlyOutput = New-Object 'object[,]' $targetRowCount, 3
+        $openOrderOutput = New-Object 'object[,]' $targetRowCount, 9
+        $weeklyActualOutput = New-Object 'object[,]' $targetRowCount, 1
+        for ($outputRow = 0; $outputRow -lt $targetRowCount; $outputRow++) {
+            $productId = Get-Key -Value $productValues[($outputRow + 1), 1]
+            for ($index = 0; $index -lt 3; $index++) {
+                $monthValue = [double]0
+                if ($index -lt $monthly.Months.Count) {
+                    $month = $monthly.Months[$index]
+                    $monthValue = Get-MapValue `
+                        -Map $monthly.Maps[$month] -Key $productId
+                }
+                $monthlyOutput[$outputRow, $index] = $monthValue
+            }
+
+            $openOrderOutput[$outputRow, 0] =
+                Get-MapValue -Map $dsOpenOrder -Key $productId
+            $openOrderOutput[$outputRow, 1] = Get-MapValue `
+                -Map $weeklyOpenOrder.Current -Key $productId
+
+            for ($index = 0; $index -lt 7; $index++) {
+                $futureValue = [double]0
+                if ($index -lt $weeklyOpenOrder.Future.Count) {
+                    $futureValue = Get-MapValue `
+                        -Map $weeklyOpenOrder.Future[$index].Values `
+                        -Key $productId
+                }
+                $openOrderOutput[$outputRow, (2 + $index)] = $futureValue
+            }
+
+            $weeklyActualOutput[$outputRow, 0] =
+                Get-MapValue -Map $weeklyActual.Values -Key $productId
+        }
+
+        $monthlyTarget = $targetSheet.Range(
+            "$($targetLayout.MonthlyStart)${targetStartRow}:$($targetLayout.MonthlyEnd)${targetLastRow}"
+        )
+        $openOrderTarget = $targetSheet.Range(
+            "$($targetLayout.OpenOrderStart)${targetStartRow}:$($targetLayout.OpenOrderEnd)${targetLastRow}"
+        )
+        $weeklyActualTarget = $targetSheet.Range(
+            "$($targetLayout.WeeklyActual)${targetStartRow}:$($targetLayout.WeeklyActual)${targetLastRow}"
+        )
+        Set-RangeValues -Worksheet $targetSheet -Range $monthlyTarget `
+            -Values $monthlyOutput -RowRuns $rowRuns `
+            -Context "write Retail Supportability $monthlyColumns"
+        Set-RangeValues -Worksheet $targetSheet -Range $openOrderTarget `
+            -Values $openOrderOutput -RowRuns $rowRuns `
+            -Context "write Retail Supportability $openOrderColumns"
+        Set-RangeValues -Worksheet $targetSheet -Range $weeklyActualTarget `
+            -Values $weeklyActualOutput -RowRuns $rowRuns `
+            -Context "write Retail Supportability $($targetLayout.WeeklyActual)"
+        Invoke-ExcelComRetry `
+            -Context "format Retail Supportability $($targetLayout.WeeklyActual)" `
+            -Operation {
+                $weeklyActualTarget.NumberFormat = '#,##0;-#,##0;;@'
+            }
+        for ($index = 0; $index -lt 7; $index++) {
+            Invoke-ExcelComRetry `
+                -Context "write future header column $($targetLayout.FutureHeaderColumn + $index)" `
+                -Operation {
+                    $header = $null
+                    try {
+                        $header = $targetSheet.Cells.Item(
+                            3, $targetLayout.FutureHeaderColumn + $index
+                        )
+                        if ($index -lt $weeklyOpenOrder.Future.Count) {
+                            $header.Value2 =
+                                $weeklyOpenOrder.Future[$index].Friday.ToOADate()
+                            $header.NumberFormat = 'mm/dd'
+                        }
+                        else {
+                            $header.ClearContents()
+                        }
+                    }
+                    finally {
+                        Release-ComObject -ComObject $header
+                    }
+                }
+        }
+
+        if ($sameWorkbook) {
+            $stockSheet = $null
+            try {
+                $stockSheet = $sourceWorkbook.Worksheets.Item('Retail INV')
+                $stockLookups = @(Set-RetailStockLookup -Worksheet $targetSheet `
+                    -SourceWorksheet $stockSheet -ProductValues $productValues `
+                    -StartRow $targetStartRow)
+            }
+            finally { Release-ComObject -ComObject $stockSheet }
+        }
+    }
+    if ($sameWorkbook) {
+        Invoke-ExcelComRetry -Context 'format Retail Supportability AC zeros as blank' -Operation {
+            $dsTarget.NumberFormat = '#,##0;-#,##0;;@'
+        }
     }
     Invoke-ExcelComRetry -Context 'restore Automatic calculation' -Operation {
         $excel.Calculation = -4105
@@ -1059,59 +1124,81 @@ public static class RetailExcelProcessResolver
     if ($stockLookups.Count) {
         Assert-RetailStockLookup -Worksheet $targetSheet -Checks $stockLookups
     }
+    $saveStarted = $true
     Invoke-ExcelComRetry -Context 'save Retail destination workbook' -Operation {
         $destinationWorkbook.Save()
     }
     if ($excel.Calculation -ne -4105) {
         throw 'Excel calculation mode is not Automatic after saving the destination workbook.'
     }
+    if ($sameWorkbook -and
+        [string]$dsTarget.NumberFormat -ne '#,##0;-#,##0;;@') {
+        throw "$DestinationSheetName AC number format validation failed."
+    }
     if ($stockLookups.Count) {
         Assert-RetailStockLookup -Worksheet $targetSheet -Checks $stockLookups
     }
 
-    Assert-ArrayValues -Actual $monthlyTarget.Value2 `
-        -Expected $monthlyOutput -RangeName "$DestinationSheetName $monthlyColumns"
-    Assert-ArrayValues -Actual $openOrderTarget.Value2 `
-        -Expected $openOrderOutput -RangeName "$DestinationSheetName $openOrderColumns"
-    Assert-ArrayValues -Actual $weeklyActualTarget.Value2 `
-        -Expected $weeklyActualOutput -RangeName "$DestinationSheetName $($targetLayout.WeeklyActual)"
-    if ([string]$weeklyActualTarget.NumberFormat -ne '#,##0;-#,##0;;@') {
-        throw "$DestinationSheetName $($targetLayout.WeeklyActual) number format validation failed."
+    if ($DsOpenOrdersOnly) {
+        Assert-ArrayValues -Actual $dsTarget.Value2 `
+            -Expected $dsOutput `
+            -RangeName "$DestinationSheetName $($targetLayout.OpenOrderStart)"
     }
-    for ($index = 0; $index -lt 7; $index++) {
-        Invoke-ExcelComRetry `
-            -Context "validate future header column $($targetLayout.FutureHeaderColumn + $index)" `
-            -Operation {
-                $header = $null
-                try {
-                    $header = $targetSheet.Cells.Item(
-                        3, $targetLayout.FutureHeaderColumn + $index
-                    )
-                    if ($index -lt $weeklyOpenOrder.Future.Count) {
-                        $expectedDate = $weeklyOpenOrder.Future[$index].Friday
-                        $actualDate = ConvertTo-Date `
-                            -Value $header.Value2 `
-                            -Context "future weekly header column $($targetLayout.FutureHeaderColumn + $index)"
-                        if ($actualDate -ne $expectedDate.Date) {
-                            throw "Future weekly header column $($targetLayout.FutureHeaderColumn + $index) has an incorrect date."
+    else {
+        Assert-ArrayValues -Actual $monthlyTarget.Value2 `
+            -Expected $monthlyOutput -RangeName "$DestinationSheetName $monthlyColumns"
+        Assert-ArrayValues -Actual $openOrderTarget.Value2 `
+            -Expected $openOrderOutput -RangeName "$DestinationSheetName $openOrderColumns"
+        Assert-ArrayValues -Actual $weeklyActualTarget.Value2 `
+            -Expected $weeklyActualOutput -RangeName "$DestinationSheetName $($targetLayout.WeeklyActual)"
+        if ([string]$weeklyActualTarget.NumberFormat -ne '#,##0;-#,##0;;@') {
+            throw "$DestinationSheetName $($targetLayout.WeeklyActual) number format validation failed."
+        }
+        for ($index = 0; $index -lt 7; $index++) {
+            Invoke-ExcelComRetry `
+                -Context "validate future header column $($targetLayout.FutureHeaderColumn + $index)" `
+                -Operation {
+                    $header = $null
+                    try {
+                        $header = $targetSheet.Cells.Item(
+                            3, $targetLayout.FutureHeaderColumn + $index
+                        )
+                        if ($index -lt $weeklyOpenOrder.Future.Count) {
+                            $expectedDate = $weeklyOpenOrder.Future[$index].Friday
+                            $actualDate = ConvertTo-Date `
+                                -Value $header.Value2 `
+                                -Context "future weekly header column $($targetLayout.FutureHeaderColumn + $index)"
+                            if ($actualDate -ne $expectedDate.Date) {
+                                throw "Future weekly header column $($targetLayout.FutureHeaderColumn + $index) has an incorrect date."
+                            }
+                            if ([string]$header.NumberFormat -ne 'mm/dd') {
+                                throw "Future weekly header column $($targetLayout.FutureHeaderColumn + $index) does not use mm/dd format."
+                            }
                         }
-                        if ([string]$header.NumberFormat -ne 'mm/dd') {
-                            throw "Future weekly header column $($targetLayout.FutureHeaderColumn + $index) does not use mm/dd format."
+                        elseif (-not [string]::IsNullOrEmpty(
+                            [string]$header.Value2
+                        )) {
+                            throw "Unused future weekly header column $($targetLayout.FutureHeaderColumn + $index) is not blank."
                         }
                     }
-                    elseif (-not [string]::IsNullOrEmpty(
-                        [string]$header.Value2
-                    )) {
-                        throw "Unused future weekly header column $($targetLayout.FutureHeaderColumn + $index) is not blank."
+                    finally {
+                        Release-ComObject -ComObject $header
                     }
                 }
-                finally {
-                    Release-ComObject -ComObject $header
-                }
-            }
-    }
+        }
 
+    }
     $refreshSucceeded = $true
+}
+catch {
+    $refreshError = $_
+    $writeContext = [string]$_.Exception.Data['RetailWriteContext']
+    $_.ErrorDetails = [Management.Automation.ErrorDetails]::new(
+        "Retail refresh failed for worksheet '$DestinationSheetName' " +
+        "in '$destinationPath'. Save started: $saveStarted.`n" +
+        "$writeContext`n$($_.Exception.Message)`n$($_.ScriptStackTrace)"
+    )
+    throw $_
 }
 finally {
     if ($sameWorkbook -and $null -ne $destinationWorkbook) {
@@ -1139,7 +1226,7 @@ finally {
         }
     }
     foreach ($object in @(
-        $weeklyActualTarget, $openOrderTarget, $monthlyTarget,
+        $dsTarget, $weeklyActualTarget, $openOrderTarget, $monthlyTarget,
         $productRange, $ddrRange, $oorRange, $targetSheet,
         $ddrSheet, $oorSheet, $destinationWorkbook,
         $sourceWorkbook, $excel
@@ -1153,20 +1240,34 @@ finally {
     }
     if ($null -ne $excelProcess) {
         try {
-            if (-not $excelProcess.HasExited -and
-                -not $excelProcess.WaitForExit(5000)) {
+            $excelExited = $excelProcess.HasExited -or
+                $excelProcess.WaitForExit(5000)
+            if (-not $excelExited) {
                 Write-Warning "Excel process $excelProcessId is still running after graceful quit retries; it was not force-terminated."
             }
         }
         finally { $excelProcess.Dispose() }
     }
+    if ($null -ne $refreshError) {
+        $refreshError.Exception.Data['RetailRetryAllowed'] =
+            -not $saveStarted -and $excelExited -and
+            $refreshError.FullyQualifiedErrorId -like 'InvokeMethodOnNull*' -and
+            -not [string]::IsNullOrWhiteSpace(
+                [string]$refreshError.Exception.Data['RetailWriteContext']
+            )
+    }
 }
 
 if ($refreshSucceeded) {
-    Write-Host (
-        'Retail supportability report refresh succeeded. ' +
-        "Weekly actual range: " +
-        "$($weeklyActual.StartDate.ToString('yyyy-MM-dd')) through " +
-        "$($weeklyActual.EndDate.ToString('yyyy-MM-dd'))."
-    )
+    if ($DsOpenOrdersOnly) {
+        Write-Host "Retail DS open orders refresh succeeded: $DestinationSheetName $($targetLayout.OpenOrderStart)."
+    }
+    else {
+        Write-Host (
+            'Retail supportability report refresh succeeded. ' +
+            "Weekly actual range: " +
+            "$($weeklyActual.StartDate.ToString('yyyy-MM-dd')) through " +
+            "$($weeklyActual.EndDate.ToString('yyyy-MM-dd'))."
+        )
+    }
 }

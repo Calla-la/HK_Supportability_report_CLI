@@ -55,9 +55,24 @@ The Retail implementation is `scripts/Update-RetailSupportability.ps1`.
 
 ## Retail Task 1 - DS Open Order
 
-- Source: `HK OOR pivot!N:V`.
+- Source: `HK OOR pivot!N:T` only; do not include columns `U:V`.
 - Sum Open Order Qty for SoldTo Nbr `5395802` by SKU.
-- Write values to destination column `AC`.
+- Match SKU to destination Product ID in `N` and write values to `AC`
+  beginning at row 4, including numeric zero for unmatched products.
+- Locate the `SKU` and SoldTo `5395802` columns from row 8 within `N:T`;
+  do not assume SKU is in `P`. The current PivotTable has SKU in `O`
+  and SoldTo `5395802` quantities in `Q`.
+- If SoldTo `5395802` is absent from `N8:T8`, warn and write numeric `0`
+  to the DS-order destination for all product rows. Do not use `U:V`.
+  A missing or duplicate SKU header remains an explicit error.
+- Format unified destination `AC` from row 4 onward as `#,##0;-#,##0;;@`
+  so numeric zero displays as blank, in both full and DS-only refreshes.
+- For an explicitly requested DS-order-only correction, run the individual
+  Retail script with `-DsOpenOrdersOnly`. Read only the DS PivotTable and
+  destination Product IDs; write and validate only `AC` from row 4 onward
+  (`AS` for a separate legacy destination). Preserve formatting except for
+  the unified `AC` zero-as-blank number format above, and
+  skip monthly actuals, weekly orders/actuals, and BB inventory formulas.
 
 ## Retail Task 2 - Weekly Open Order
 
@@ -95,14 +110,77 @@ is separate from this removed task.
 - Monday through Thursday: use the previous Monday through Sunday.
 - Friday through Sunday: use the current Monday through Friday.
 
-## Protection requirements
+## Independent Retail inbound PO extension
+
+On 2026-12-01 the user first requested documentation, then authorized
+implementation and a trial on `test CLI.xlsx` only. The independent entry
+point is `scripts\Refresh-RetailIbPo.ps1 -WorkbookPath "<authorized workbook>"`.
+After accepting the corrected trial on 2026-12-01, the user requested adding
+this verified command to `refresh surface inbound PO`. Future execution
+requests for that shortcut run CMMR WeeklyOnly, CMMR DsOnly, then Retail
+against the formal workbook as documented in `.github\copilot-instructions.md`.
+Updating the shortcut itself does not authorize an immediate workbook run.
+Do not change the existing CMMR inbound PO script or rules. Keep this shortcut
+separate from `refresh HK all surface reports`.
+
+- Map the CMMR `T` condition/input reference to Retail `AC` (DS Order).
+  This is a rule-reference mapping, not permission to overwrite Retail AC.
+- Map CMMR `W:AB` to Retail `AM:AQ` (SGDC IB, Release Date), reducing six
+  weeks to five. Apply the corresponding five-week headers to `AM3:AQ3`.
+- The user confirmed the Retail SGDC eligibility condition is `AL > AC`
+  **or** `AC = 0`, corresponding to CMMR `V > T or T = 0`. AL is a
+  read-only condition input, not a destination. Otherwise follow the
+  confirmed CMMR weekly selection and zero/blank rules with five weeks.
+- Map CMMR `AC:AH` to Retail `AR:AV` (DS IB, RSD), reducing six weeks to
+  five. Apply the corresponding five-week headers to `AR3:AV3`.
+- The user confirmed the source substitutions: keep `IB PO pvt!CA:DZ`
+  unchanged, replace `CMMR pvt!A:BZ` with `RT pvt!A:BZ`, and map
+  `CMMR INV` to `Retail INV`.
+- For `AM:AQ`, use `RT pvt!A:BZ` HK confirmed quantities by Date to release,
+  selecting the earliest five nonzero weeks from the current week onward.
+  For `AR:AV`, keep the CMMR DS source and Plant 5861+5864 aggregation,
+  replacing the T reference with Retail AC and using five fixed
+  Friday-ending buckets: AC must be nonzero and the per-SKU plant total
+  must be greater than or equal to AC.
+- The inventory-sheet substitution is a source-name mapping only. The
+  confirmed CMMR inbound modes do not compare or copy inventory; do not
+  reintroduce the obsolete default branch's inventory comparisons or add
+  an inventory update without a new explicit business rule.
+- Retail Product ID is in `N3`, with product data beginning at row 4.
+  Match Retail SKUs; do not directly copy CMMR product-row results.
+- Preserve Retail `AL`, row 1, all existing formatting, and all cells
+  outside the eventually authorized inbound header/data ranges.
+- Read-only inspection confirmed `AL` is Total with formulas summing
+  `AD:AK`, and `AW` sums inbound quantities in `AM:AV`. The confirmed Retail
+  counterpart of CMMR `V` is `AL`. The source substitutions above are now
+  confirmed. The test workbook's RT pvt layout was verified through Excel COM:
+  metadata row 3, dates row 4, SKU/countries row 5, products from row 6.
+- Reuse the accepted CMMR planners through read-only SKU/AC/AL input
+  adaptation and retain only their first five output weeks. Do not execute
+  the CMMR entry point. Include hidden/filtered product rows using the
+  UsedRange-bounded Formula scan, not End or Find.
+- Write only AM3:AV3 and AM:AV from row 4 through the last Retail product.
+  Preserve formatting except the accepted missing-DS-date zero-blank header
+  number format. Validate numeric zero displays blank, protected content and
+  report formatting before saving and after reopening. Restore Automatic
+  calculation before the single save; disable AutoSave during changes.
+- On 2026-12-01 the user authorized temporarily removing the RT pvt manual
+  SKU filter to read all SKUs, restoring the original selection, and rerunning
+  AM:AV in the test workbook. Preserve Plant, date and all other filters.
+  Perform this temporary expansion in a read-only Excel COM session, restore
+  the SKU selection even on read failure, and close without saving. Reopen
+  the original workbook for the protected destination write so expanded pivot
+  styles/UsedRange never persist. Do not refresh the source or modify CMMR.
+  Reject unsupported SKU label/value filters explicitly before any write.
+
+## Standard refresh protection requirements
 
 - For the unified workbook, only write destination columns `P:R`, `AC:AK`,
   `BA`, and the BB product-row formulas below from row 4 onward, plus headers
   `AE3:AK3`.
-- Do not change row 1 or `AD3`.
+- Do not change row 1, `AD3`, or column `AL` (values, formulas, or formatting).
 - Preserve all existing cell formatting and number formats, except set
-  populated `AE3:AK3` headers to `mm/dd` and format `BA` as a zero-decimal
+  populated `AE3:AK3` headers to `mm/dd` and format `AC` and `BA` as zero-decimal
   number with numeric zero displayed as blank.
 - Do not change any other values, formulas, conditional formatting, widths,
   heights, grouping, filters, sorting, outlines, freeze panes, PivotTables,
@@ -116,6 +194,20 @@ is separate from this removed task.
   PID after COM release without force-terminating it.
 - Retry transient rejected Excel COM operations for at most 10 seconds, then
   report the exact operation that failed.
+
+## Controlled recovery in the combined refresh
+
+- Retry only Retail, at most once, when a batch cell write fails with
+  `InvokeMethodOnNull`, no destination save has been attempted, and the
+  script-owned Excel process has exited after the existing graceful cleanup.
+- Do not retry other errors, save or validation failures, or an attempt whose
+  Excel process remains running. Never force-terminate Excel.
+- Do not rerun inventory or CMMR; their saved results remain unchanged.
+- Include the destination workbook, worksheet, failed row/column range,
+  save-attempt state, and call stack in failure diagnostics.
+- If the one retry fails, stop and surface the error. The individual Retail
+  script still performs one attempt and reports whether recovery is safe;
+  the combined entry point owns the single retry.
 
 ## Retail BB - Live inventory lookup
 

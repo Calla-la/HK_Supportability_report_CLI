@@ -13,6 +13,8 @@ param(
 
     [switch]$OpenOrdersOnly,
 
+    [switch]$UOnly,
+
     [switch]$InventoryOnly,
 
     [switch]$WeeklyOnly,
@@ -21,6 +23,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($UOnly) {
+    if ($MonthlyOnly -or $OpenOrdersOnly -or $InventoryOnly -or $WeeklyOnly) {
+        throw 'UOnly cannot be combined with another Only mode.'
+    }
+    $OpenOrdersOnly = $true
+}
 
 if ($OpenOrdersOnly -and $MonthlyOnly) {
     throw 'OpenOrdersOnly cannot be combined with MonthlyOnly.'
@@ -668,16 +677,38 @@ function Get-LastDataRow {
         [int]$Column
     )
 
-    $bottomCell = $null
+    $usedRange = $null
+    $usedRows = $null
+    $firstCell = $null
     $lastCell = $null
+    $dataRange = $null
     try {
-        $bottomCell = $Worksheet.Cells.Item(1048576, $Column)
-        $lastCell = $bottomCell.End(-4162)
-        return [int]$lastCell.Row
+        $usedRange = $Worksheet.UsedRange
+        $usedRows = $usedRange.Rows
+        $firstRow = [int]$usedRange.Row
+        $lastRow = $firstRow + [int]$usedRows.Count - 1
+        $firstCell = $Worksheet.Cells.Item($firstRow, $Column)
+        $lastCell = $Worksheet.Cells.Item($lastRow, $Column)
+        $dataRange = $Worksheet.Range($firstCell, $lastCell)
+        # End(xlUp) and Find can omit filtered-out trailing product rows.
+        $formulas = $dataRange.Formula
+        if ($firstRow -eq $lastRow) {
+            if (-not [string]::IsNullOrEmpty([string]$formulas)) { return $firstRow }
+        } else {
+            for ($row = $formulas.GetLength(0); $row -ge 1; $row--) {
+                if (-not [string]::IsNullOrEmpty([string]($formulas[$row, 1]))) {
+                    return $firstRow + $row - 1
+                }
+            }
+        }
+        return 1
     }
     finally {
+        Release-ComObject -ComObject $dataRange
         Release-ComObject -ComObject $lastCell
-        Release-ComObject -ComObject $bottomCell
+        Release-ComObject -ComObject $firstCell
+        Release-ComObject -ComObject $usedRows
+        Release-ComObject -ComObject $usedRange
     }
 }
 
@@ -840,8 +871,12 @@ foreach ($path in @($SourceWorkbookPath, $DestinationWorkbookPath)) {
 $sourcePath = (Resolve-Path -LiteralPath $SourceWorkbookPath).Path
 $destinationPath = (Resolve-Path -LiteralPath $DestinationWorkbookPath).Path
 $sameWorkbook = $sourcePath -eq $destinationPath
+if ($UOnly -and -not $sameWorkbook) {
+    throw 'UOnly requires the unified source and destination workbook.'
+}
 $monthlyColumns = if ($sameWorkbook) { @('N', 'P') } else { @('O', 'Q') }
-$openOrderColumns = if ($sameWorkbook) { @('R', 'U') } else { @('S', 'V') }
+$openOrderColumns = if ($UOnly) { @('U', 'U') }
+    elseif ($sameWorkbook) { @('R', 'U') } else { @('S', 'V') }
 $stockWeeklyColumns = if ($sameWorkbook) {
     if ($InventoryOnly) { @('AK', 'AK') }
     elseif ($WeeklyOnly) { @('AL', 'AL') }
@@ -868,6 +903,7 @@ $destinationWorkbook = $null
 $excelProcess = $null
 $refreshSucceeded = $false
 $comFilterRegistered = $false
+$autoSaveWasOn = $false
 
 try {
     Register-CmmrExcelComFilter
@@ -920,6 +956,10 @@ public static class ExcelProcessResolver
     }
     if ([bool]$destinationWorkbook.ReadOnly) {
         throw "Destination workbook opened as read-only: $destinationPath"
+    }
+    if ($UOnly) {
+        $autoSaveWasOn = [bool]$destinationWorkbook.AutoSaveOn
+        if ($autoSaveWasOn) { $destinationWorkbook.AutoSaveOn = $false }
     }
 
     if (-not $MonthlyOnly -and -not $OpenOrdersOnly -and -not $WeeklyOnly) {
@@ -1023,7 +1063,8 @@ public static class ExcelProcessResolver
         $monthlyOutput = New-Object 'object[,]' $targetRowCount, 3
     }
     if (-not $MonthlyOnly -and -not $InventoryOnly -and -not $WeeklyOnly) {
-        $openOrderOutput = New-Object 'object[,]' $targetRowCount, 4
+        $openOrderColumnCount = if ($UOnly) { 1 } else { 4 }
+        $openOrderOutput = New-Object 'object[,]' $targetRowCount, $openOrderColumnCount
     }
     if (-not $MonthlyOnly -and -not $OpenOrdersOnly) {
         $stockWeeklyColumnCount = if ($InventoryOnly -or $WeeklyOnly) { 1 } else { 2 }
@@ -1046,14 +1087,19 @@ public static class ExcelProcessResolver
             }
         }
         if (-not $MonthlyOnly -and -not $InventoryOnly -and -not $WeeklyOnly) {
-            $openOrderOutput[$outputRow, 0] =
-                Get-MapValue -Map $columnS -Key $productId
-            $openOrderOutput[$outputRow, 1] =
-                Get-MapValue -Map $columnT -Key $productId
-            $openOrderOutput[$outputRow, 2] =
-                Get-MapValue -Map $columnU -Key $productId
-            $openOrderOutput[$outputRow, 3] =
-                Get-MapValue -Map $columnV -Key $productId
+            if ($UOnly) {
+                $openOrderOutput[$outputRow, 0] =
+                    Get-MapValue -Map $columnV -Key $productId
+            } else {
+                $openOrderOutput[$outputRow, 0] =
+                    Get-MapValue -Map $columnS -Key $productId
+                $openOrderOutput[$outputRow, 1] =
+                    Get-MapValue -Map $columnT -Key $productId
+                $openOrderOutput[$outputRow, 2] =
+                    Get-MapValue -Map $columnU -Key $productId
+                $openOrderOutput[$outputRow, 3] =
+                    Get-MapValue -Map $columnV -Key $productId
+            }
         }
         if (-not $MonthlyOnly -and -not $OpenOrdersOnly) {
             if ($WeeklyOnly) {
@@ -1118,6 +1164,10 @@ public static class ExcelProcessResolver
     Invoke-ExcelComRetry -Context 'restore Automatic calculation before destination save' -Operation {
         $excel.Calculation = -4105
     }
+    if ($UOnly) {
+        Assert-ArrayValues -Actual $openOrderTarget.Value2 `
+            -Expected $openOrderOutput -RangeName "$DestinationSheetName U:U"
+    }
     $destinationWorkbook.Save()
     if ($excel.Calculation -ne -4105) {
         throw 'Excel calculation mode is not Automatic after saving the destination workbook.'
@@ -1147,6 +1197,7 @@ public static class ExcelProcessResolver
     }
 
     $refreshSucceeded = $true
+    if ($autoSaveWasOn) { $destinationWorkbook.AutoSaveOn = $true }
 }
 finally {
     if ($sameWorkbook -and $null -ne $destinationWorkbook) {
