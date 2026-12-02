@@ -1155,6 +1155,72 @@ function Set-SystemConfirmationContent {
     }
 }
 
+function Update-ConfirmationPivots {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Workbook
+    )
+
+    foreach ($prefix in @('CMMR', 'RT')) {
+        $worksheetName = "$prefix pvt"
+        $sourceData = "'$prefix confirmation'!C1:C76"
+        $worksheet = $null
+        $pivotTables = $null
+        try {
+            $worksheet = $Workbook.Worksheets.Item($worksheetName)
+            $pivotTables = $worksheet.PivotTables()
+            if ($pivotTables.Count -eq 0) {
+                throw "Worksheet '$worksheetName' does not contain any PivotTables."
+            }
+
+            for ($index = 1; $index -le $pivotTables.Count; $index++) {
+                $pivotTable = $null
+                $pivotCache = $null
+                try {
+                    $pivotTable = $pivotTables.Item($index)
+                    $pivotCache = $pivotTable.PivotCache()
+                    if ($pivotCache.SourceType -ne 1) {
+                        throw 'Expected a worksheet-range PivotTable source.'
+                    }
+
+                    # The confirmation sheets were replaced; rebind their existing local source.
+                    $pivotCache.SourceData = $sourceData
+                    $preserveFormatting = $pivotTable.PreserveFormatting
+                    $hasAutoFormat = $pivotTable.HasAutoFormat
+                    try {
+                        $pivotTable.PreserveFormatting = $true
+                        $pivotTable.HasAutoFormat = $false
+                        if (-not $pivotTable.RefreshTable()) {
+                            throw 'RefreshTable returned false.'
+                        }
+                    }
+                    finally {
+                        $pivotTable.PreserveFormatting = $preserveFormatting
+                        $pivotTable.HasAutoFormat = $hasAutoFormat
+                    }
+
+                    if ([string]$pivotCache.SourceData -ne $sourceData) {
+                        throw "PivotTable source was not retained as $sourceData."
+                    }
+                    Write-Host "Refreshed '$worksheetName' PivotTable '$($pivotTable.Name)' from $sourceData."
+                }
+                catch {
+                    $pivotName = if ($null -ne $pivotTable) { $pivotTable.Name } else { $index }
+                    throw "Failed to refresh '$worksheetName' PivotTable '$pivotName': $($_.Exception.Message)"
+                }
+                finally {
+                    Release-ComObject -ComObject $pivotCache
+                    Release-ComObject -ComObject $pivotTable
+                }
+            }
+        }
+        finally {
+            Release-ComObject -ComObject $pivotTables
+            Release-ComObject -ComObject $worksheet
+        }
+    }
+}
+
 function Assert-SystemConfirmationContent {
     param(
         [Parameter(Mandatory = $true)]
@@ -1400,6 +1466,8 @@ try {
         $lastWorksheet = $null
     }
 
+    Update-ConfirmationPivots -Workbook $workbook
+
     Save-WorkbookWithRetry `
         -Workbook $cmmrOorWorkbook `
         -WorkbookName (Split-Path -Leaf $cmmrOorPath)
@@ -1427,7 +1495,7 @@ try {
         throw 'Excel calculation mode is not Automatic after saving.'
     }
 
-    Write-Host 'CMMR-RT inventory, system confirmation, and confirmation-sheet copy update succeeded.'
+    Write-Host 'CMMR-RT inventory, system confirmation, confirmation-sheet copy, and confirmation-pivot refresh succeeded.'
 }
 finally {
     if ($null -ne $rtOorWorkbook) {

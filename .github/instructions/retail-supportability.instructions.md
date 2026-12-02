@@ -65,6 +65,10 @@ The Retail implementation is `scripts/Update-RetailSupportability.ps1`.
 - If SoldTo `5395802` is absent from `N8:T8`, warn and write numeric `0`
   to the DS-order destination for all product rows. Do not use `U:V`.
   A missing or duplicate SKU header remains an explicit error.
+- This missing-customer/no-order zero-as-blank result is user-accepted normal
+  behavior. Retain the diagnostic in logs, but omit it from routine user-facing
+  progress and completion messages. Do not pause or retry solely for this case.
+  Continue to verify the result and report genuine processing/validation errors.
 - Format unified destination `AC` from row 4 onward as `#,##0;-#,##0;;@`
   so numeric zero displays as blank, in both full and DS-only refreshes.
 - For an explicitly requested DS-order-only correction, run the individual

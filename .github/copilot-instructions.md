@@ -1,3 +1,49 @@
+# AA execution and BB verification
+
+For an explicit execution request for either shortcut below, use AA as the
+executor and BB as the independent verifier. This adds coordination only;
+the existing commands, business rules, workbook paths, step order, and
+protection requirements below remain authoritative.
+
+- Start only the shortcut(s) and workbook explicitly requested by the user.
+  Mentioning, configuring, documenting, or publishing a shortcut is not
+  execution authorization. Never schedule or initiate a refresh independently.
+- Read `.github\agents\AA.agent.md` and `.github\agents\BB.agent.md`.
+  Delegate execution to AA, then immediately delegate verification to BB.
+  Keep coordination in the parent session; neither worker launches the other.
+  If a profile is not yet available as an agent type, use a general-purpose
+  worker with that profile's complete instructions and the corresponding
+  display name. Do not silently skip BB.
+- Pass the exact user request, authorized workbook, relevant instructions,
+  completed-step ledger, logs, save/validation state, and owned Excel PIDs
+  between workers. Retain these in the session, not in the business workbook
+  or tracked repository files.
+- AA must hand off on either completion or an intermediate failure. On a
+  failure, pause all later write steps and ask BB to diagnose immediately.
+  No AA write process may still be running when BB opens the workbook.
+- BB returns PASS, FIX_REQUIRED, or BLOCKED with evidence. A script exit code
+  alone is not independent verification. PASS requires checking the persisted
+  workbook against the requested rules and the protection evidence.
+- For FIX_REQUIRED, send BB's concrete, safe remedy back to AA and have BB
+  recheck the result. Resume only the failed or invalidated authorized steps,
+  then finish the remaining requested steps. Never rerun successful unrelated
+  steps or invoke the other shortcut unless the user requested it.
+- Recovery must respect every existing script-specific retry and save-state
+  restriction. Do not alter business rules, refresh protected source pivots,
+  edit scripts, overwrite files, discard user changes, or force-close Excel to
+  make verification pass. An uncertain save state or a remedy outside those
+  boundaries is BLOCKED, not permission to improvise.
+- Continue without requesting routine confirmations while safe progress is
+  possible. Do not repeat the same failed remedy without new evidence; a
+  repeated failure with no new safe remedy is BLOCKED rather than an endless
+  retry loop. Existing permissions and approval requirements still apply.
+- Notify the user when BB has passed the complete requested task, or when
+  progress requires user input. For a blocker, report the exact step, error,
+  saved partial results, attempted remedies, and the decision needed.
+  Do not report completion while BB verification is pending.
+- This is session-scoped coordination, not an unattended background service.
+  Configuration changes alone must not start a report run.
+
 # Independent Surface inbound PO shortcut
 
 When the user says `refresh surface inbound PO` (case-insensitive), run
@@ -98,6 +144,14 @@ do not run the refresh unless the user requests execution.
      -WorkbookPath "C:\Users\v-capan\OneDrive - Microsoft\disk C\HK ACCN COM online\3_CLI\1_HK CMMR+RT Order and Supply data CLI.xlsx"
    ```
 
+   After updating and copying both `CMMR confirmation` and `RT confirmation`
+   into this workbook, this script refreshes every PivotTable on `CMMR pvt`
+   and `RT pvt`, respectively, before its final target-workbook save.
+   Keep their existing local confirmation A:BX sources, filters, layout,
+   and formatting; rebind the source to the replacement confirmation sheets.
+   A failed pivot refresh stops the workflow before supportability runs.
+   Do not refresh unrelated pivots or invoke the inbound shortcut.
+
 4. Only after the preceding script and its final validation succeed, run
    the CMMR and Retail supportability refresh:
 
@@ -132,6 +186,10 @@ do not run the refresh unless the user requests execution.
   (currently `O` and `Q`), not fixed column positions.
   Do not include source columns `U:V`. If `5395802` is absent from `N8:T8`,
   warn and write numeric zero to Retail `AC`, displaying zero as blank.
+  The user accepts this missing-customer/no-order result as normal. Keep the
+  diagnostic in execution logs, but do not pause, retry, or notify the user
+  solely about it. AA and BB must still verify numeric zero and blank display;
+  genuine source-layout, calculation, save, or validation errors remain reportable.
   Preserve Retail `AL` values, formulas, and formatting.
 - Standard CMMR `X:AA` refresh functionality has been removed. Preserve existing
   `CMMR Supportability!X:AA` data, headers, formulas, and formatting.

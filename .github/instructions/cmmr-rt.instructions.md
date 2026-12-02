@@ -151,6 +151,30 @@ Apply the following rules to `CMMR allregion OOR.xlsx` and
    when `ShipTo Ctry` is `HK`, and light blue otherwise.
 10. Refresh PivotTable caches after normalizing Plant values.
 
+## Unified confirmation PivotTables
+
+After both processed confirmation sheets have been copied into the unified
+workbook as `CMMR confirmation` and `RT confirmation`, refresh every PivotTable
+on `CMMR pvt` and `RT pvt` before the final unified-workbook save and before
+the subsequent supportability update.
+
+- Use `Update-ConfirmationPivots` in `scripts\Update-CmmrRt.ps1`.
+- The existing local sources are `'CMMR confirmation'!C1:C76` and
+  `'RT confirmation'!C1:C76` (whole columns A:BX in R1C1 notation).
+  Rebind the caches to these local sources after replacing the sheets,
+  so they do not retain deleted-sheet or external-workbook references.
+- Refresh the individual PivotTables, checking that `RefreshTable()` succeeds
+  and that the expected local source is retained. Missing sheets, missing
+  PivotTables, unsupported sources, and failed refreshes must stop the run.
+- Preserve filters, field layout, and formatting. Temporarily preserve
+  formatting and disable automatic formatting during refresh, then restore
+  those properties. Do not clear filters or change missing-item retention.
+- Do not use `RefreshAll` or refresh `HK OOR Pivot`, `IB PO pvt`, or other
+  unrelated pivots. This change does not add inbound execution to the standard
+  refresh and does not change `refresh surface inbound PO`.
+- Keep Automatic calculation and the existing save and graceful COM cleanup
+  safeguards. A configuration-change request alone does not run the workbook.
+
 ## System confirmation validation
 
 Confirm all of the following after saving:
