@@ -1,33 +1,41 @@
-# AA execution and BB verification
+# AA execution and exception-only BB review
 
 For an explicit execution request for either shortcut below, use AA as the
-executor and BB as the independent verifier. This adds coordination only;
-the existing commands, business rules, workbook paths, step order, and
+executor. Involve BB only when an error, abnormal interruption, failed
+validation, or uncertain save state prevents AA from continuing normally.
+An uninterrupted successful run does not require BB review. This adds
+coordination only; the existing commands, business rules, workbook paths, step order, and
 protection requirements below remain authoritative.
 
 - Start only the shortcut(s) and workbook explicitly requested by the user.
   Mentioning, configuring, documenting, or publishing a shortcut is not
   execution authorization. Never schedule or initiate a refresh independently.
-- Read `.github\agents\AA.agent.md` and `.github\agents\BB.agent.md`.
-  Delegate execution to AA, then immediately delegate verification to BB.
+- Read `.github\agents\AA.agent.md`; read `.github\agents\BB.agent.md`
+  when an exception requires BB. Delegate execution to AA. Do not launch BB
+  for routine preflight, successful intermediate steps, or normal completion.
   Keep coordination in the parent session; neither worker launches the other.
   If a profile is not yet available as an agent type, use a general-purpose
   worker with that profile's complete instructions and the corresponding
-  display name. Do not silently skip BB.
+  display name. Do not skip BB when a qualifying exception occurs.
 - Pass the exact user request, authorized workbook, relevant instructions,
   completed-step ledger, logs, save/validation state, and owned Excel PIDs
   between workers. Retain these in the session, not in the business workbook
   or tracked repository files.
-- AA must hand off on either completion or an intermediate failure. On a
-  failure, pause all later write steps and ask BB to diagnose immediately.
+- AA reports normal completion directly after the existing scripts' required
+  validations and graceful cleanup succeed. Do not add a separate full-workbook
+  audit or new baseline-capture requirement to the normal path.
+  On an error or abnormal interruption, pause all later write steps and ask
+  BB to diagnose immediately.
   No AA write process may still be running when BB opens the workbook.
-- BB returns PASS, FIX_REQUIRED, or BLOCKED with evidence. A script exit code
-  alone is not independent verification. PASS requires checking the persisted
-  workbook against the requested rules and the protection evidence.
+- BB returns PASS, FIX_REQUIRED, or BLOCKED with evidence for the affected
+  step and protections. A script exit code alone is not independent
+  verification of an incident. BB's review is not a full-task audit.
 - For FIX_REQUIRED, send BB's concrete, safe remedy back to AA and have BB
-  recheck the result. Resume only the failed or invalidated authorized steps,
-  then finish the remaining requested steps. Never rerun successful unrelated
-  steps or invoke the other shortcut unless the user requested it.
+  recheck the affected result. Once the incident is resolved, AA finishes
+  the remaining requested steps without another BB review unless a new
+  exception occurs. Resume only the failed or invalidated authorized steps.
+  Never rerun successful unrelated steps or invoke the other shortcut unless
+  the user requested it.
 - Recovery must respect every existing script-specific retry and save-state
   restriction. Do not alter business rules, refresh protected source pivots,
   edit scripts, overwrite files, discard user changes, or force-close Excel to
@@ -37,10 +45,11 @@ protection requirements below remain authoritative.
   possible. Do not repeat the same failed remedy without new evidence; a
   repeated failure with no new safe remedy is BLOCKED rather than an endless
   retry loop. Existing permissions and approval requirements still apply.
-- Notify the user when BB has passed the complete requested task, or when
-  progress requires user input. For a blocker, report the exact step, error,
-  saved partial results, attempted remedies, and the decision needed.
-  Do not report completion while BB verification is pending.
+- Notify the user when AA has completed the requested task with required
+  script validations and cleanup, and any incident-specific BB review is
+  resolved, or when progress requires user input. For a blocker, report the
+  exact step, error, saved partial results, attempted remedies, and the decision needed.
+  Do not report completion while an incident remains unresolved.
 - This is session-scoped coordination, not an unattended background service.
   Configuration changes alone must not start a report run.
 
@@ -188,8 +197,9 @@ do not run the refresh unless the user requests execution.
   warn and write numeric zero to Retail `AC`, displaying zero as blank.
   The user accepts this missing-customer/no-order result as normal. Keep the
   diagnostic in execution logs, but do not pause, retry, or notify the user
-  solely about it. AA and BB must still verify numeric zero and blank display;
-  genuine source-layout, calculation, save, or validation errors remain reportable.
+  solely about it. AA must still verify numeric zero and blank display;
+  this accepted result alone does not trigger BB.
+  Genuine source-layout, calculation, save, or validation errors remain reportable.
   Preserve Retail `AL` values, formulas, and formatting.
 - Standard CMMR `X:AA` refresh functionality has been removed. Preserve existing
   `CMMR Supportability!X:AA` data, headers, formulas, and formatting.
